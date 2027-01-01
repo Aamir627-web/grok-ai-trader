@@ -6,7 +6,7 @@ import ccxt
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="GROK AI | Command Trader", layout="wide")
+st.set_page_config(page_title="GROK AI | Binance Demo Trader", layout="wide")
 
 st.markdown("""
 <style>
@@ -22,22 +22,9 @@ st.markdown("""
     .green { color: #22c55e; font-weight: 700; }
     .red { color: #ef4444; font-weight: 700; }
     .gray { color: #9ca3af; font-weight: 700; }
-    div[data-testid="stMetric"] {
-        background: #111827;
-        border: 1px solid #1f2937;
-        border-radius: 10px;
-        padding: 12px 16px;
-    }
-    div[data-testid="stMetricValue"] > div {
-        color: #ffffff !important;
-        font-size: 24px !important;
-        font-weight: 800 !important;
-    }
-    div[data-testid="stMetricLabel"] > div {
-        color: #9ca3af !important;
-        font-size: 12px !important;
-        text-transform: uppercase;
-    }
+    div[data-testid="stMetric"] { background: #111827; border: 1px solid #1f2937; border-radius: 10px; padding: 12px 16px; }
+    div[data-testid="stMetricValue"] > div { color: #ffffff !important; font-size: 24px !important; font-weight: 800 !important; }
+    div[data-testid="stMetricLabel"] > div { color: #9ca3af !important; font-size: 12px !important; text-transform: uppercase; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -50,6 +37,18 @@ def get_ex():
         "retries": 3,
         "options": {"defaultType": "swap"},
     })
+
+
+@st.cache_resource
+def get_binance_demo():
+    ex = ccxt.binance({
+        "apiKey": st.secrets.get("BINANCE_API_KEY", ""),
+        "secret": st.secrets.get("BINANCE_API_SECRET", ""),
+        "enableRateLimit": True,
+        "options": {"defaultType": "future"},
+    })
+    ex.enable_demo_trading(True)
+    return ex
 
 
 def rsi(series, period=6):
@@ -66,10 +65,7 @@ def get_scan_list(min_vol_m=3, limit=30):
     ex = get_ex()
     try:
         markets = ex.load_markets()
-        perps = [
-            s for s, m in markets.items()
-            if m.get("swap") and m.get("quote") == "USDT" and m.get("active")
-        ]
+        perps = [s for s, m in markets.items() if m.get("swap") and m.get("quote") == "USDT" and m.get("active")]
         tickers = ex.fetch_tickers()
     except Exception:
         return []
@@ -86,8 +82,7 @@ def get_scan_list(min_vol_m=3, limit=30):
     by_gain = sorted(rows, key=lambda x: x["chg"], reverse=True)[:max(limit // 4, 3)]
     by_loss = sorted(rows, key=lambda x: x["chg"])[:max(limit // 4, 3)]
 
-    seen = set()
-    final = []
+    seen, final = set(), []
     for item in by_vol + by_gain + by_loss:
         if item["sym"] not in seen:
             seen.add(item["sym"])
@@ -157,17 +152,9 @@ def analyze_symbol(sym, chg=0.0):
         tp = price * (1.04 if sig == "LONG" else 0.96)
 
         return {
-            "sym": sym.split("/")[0],
-            "full": sym,
-            "price": price,
-            "chg": chg,
-            "vwap": vwap,
-            "rsi": r_val,
-            "sig": sig,
-            "score": score,
-            "sl": sl,
-            "tp": tp,
-            "reasons": "; ".join(reasons),
+            "sym": sym.split("/")[0], "full": sym, "price": price, "chg": chg,
+            "vwap": vwap, "rsi": r_val, "sig": sig, "score": score,
+            "sl": sl, "tp": tp, "reasons": "; ".join(reasons),
         }
     except Exception:
         return None
@@ -195,112 +182,117 @@ def format_signal_msg(r):
     )
 
 
-def find_symbol(query):
+def find_binance_symbol(query):
     q = query.upper().replace("USDT", "").replace("/", "").strip()
-    ex = get_ex()
-    try:
-        markets = ex.load_markets()
-        for s in markets:
+    ex = get_binance_demo()
+    markets = ex.load_markets()
+    for s, m in markets.items():
+        if m.get("swap") and m.get("quote") == "USDT":
             base = s.split("/")[0].upper()
-            if base == q or (len(q) >= 3 and base.startswith(q)):
-                if markets[s].get("swap"):
-                    return s
-        for s in markets:
-            base = s.split("/")[0].upper()
-            if q in base and markets[s].get("swap"):
+            if base == q:
                 return s
-    except Exception:
-        pass
-    return f"{q}/USDT:USDT"
+    return None
 
 
-def current_price(sym):
+def current_binance_price(sym):
     try:
-        t = get_ex().fetch_ticker(sym)
+        t = get_binance_demo().fetch_ticker(sym)
         return float(t.get("last") or 0)
     except Exception:
         return 0.0
 
 
-def paper_open(sym, side, usdt_amt):
-    r = analyze_symbol(sym)
-    price = r["price"] if r else current_price(sym)
-    if not price or price <= 0:
-        return "❌ Price nahi mila."
+def place_binance_order(coin, side, usdt_amt):
+    try:
+        ex = get_binance_demo()
+        sym = find_binance_symbol(coin)
+        if not sym:
+            return "❌ Binance Demo par yeh coin nahi hai. BTC, ETH, SOL, BNB, XRP, DOGE try karo."
 
-    positions = st.session_state.positions
-    if any(p["sym"] == sym for p in positions):
-        return f"⚠️ **{sym.split('/')[0]}** ka position pehle se open hai."
+        price = current_binance_price(sym)
+        if not price or price <= 0:
+            return "❌ Binance Demo price nahi mila."
 
-    if st.session_state.balance < usdt_amt:
-        return f"❌ Balance kam hai. Available: `${st.session_state.balance:.2f}`"
+        qty_raw = usdt_amt / price
+        qty = float(ex.amount_to_precision(sym, qty_raw))
+        if qty <= 0:
+            return "❌ Quantity bahut chhoti hai (amount thoda badhao)."
 
-    qty = usdt_amt / price
-    sl = r["sl"] if r else price * (0.97 if side == "LONG" else 1.03)
-    tp = r["tp"] if r else price * (1.04 if side == "LONG" else 0.96)
+        try:
+            ex.set_leverage(2, sym)
+        except Exception:
+            pass
 
-    pos = {
-        "sym": sym,
-        "name": sym.split("/")[0],
-        "side": side,
-        "entry": price,
-        "qty": qty,
-        "usdt": usdt_amt,
-        "sl": sl,
-        "tp": tp,
-        "time": datetime.now().strftime("%H:%M:%S"),
-    }
-    st.session_state.balance -= usdt_amt
-    positions.append(pos)
-    return (
-        f"✅ **PAPER {side} OPENED: {pos['name']}**\n"
-        f"- Entry: `{price:.6g}` | Qty: `{qty:.6g}` | Margin: `${usdt_amt:.2f}`\n"
-        f"- SL: `{sl:.6g}` | TP: `{tp:.6g}`"
-    )
+        order_side = "buy" if side == "LONG" else "sell"
+        order = ex.create_order(sym, "market", order_side, qty)
+
+        sl = price * (0.97 if side == "LONG" else 1.03)
+        tp = price * (1.04 if side == "LONG" else 0.96)
+        exit_side = "sell" if side == "LONG" else "buy"
+
+        try:
+            ex.create_order(sym, "STOP_MARKET", exit_side, qty, params={"stopPrice": round(sl, 4), "reduceOnly": True})
+            ex.create_order(sym, "TAKE_PROFIT_MARKET", exit_side, qty, params={"stopPrice": round(tp, 4), "reduceOnly": True})
+        except Exception as e:
+            return f"⚠️ Entry order lag gaya par SL/TP me issue: `{e}`"
+
+        st.session_state.positions.append({
+            "sym": sym, "name": sym.split("/")[0], "side": side,
+            "entry": price, "qty": qty, "usdt": usdt_amt,
+            "sl": sl, "tp": tp, "time": datetime.now().strftime("%H:%M:%S"),
+        })
+
+        return (
+            f"✅ **BINANCE DEMO {side} PLACED: {sym.split('/')[0]}**\n"
+            f"- Entry: `{price:.6g}` | Qty: `{qty}` | Margin: `${usdt_amt:.2f}`\n"
+            f"- SL: `{sl:.6g}` | TP: `{tp:.6g}`"
+        )
+    except Exception as e:
+        return f"❌ Binance Demo error: `{e}`"
 
 
-def paper_close(target="ALL"):
-    positions = st.session_state.positions
-    if not positions:
-        return "ℹ️ Koi open paper position nahi hai."
+def close_binance_positions(target="ALL"):
+    try:
+        ex = get_binance_demo()
+        positions = st.session_state.positions
+        if not positions:
+            return "ℹ️ Koi open position nahi hai."
 
-    closed = []
-    remain = []
-    for p in positions:
-        if target == "ALL" or p["name"] == target or p["sym"] == target:
-            px = current_price(p["sym"]) or p["entry"]
-            pnl = (px - p["entry"]) * p["qty"] if p["side"] == "LONG" else (p["entry"] - px) * p["qty"]
-            st.session_state.balance += p["usdt"] + pnl
-            st.session_state.closed_trades.append({**p, "exit": px, "pnl": pnl})
-            closed.append(f"- **{p['name']} ({p['side']})**: Exit `{px:.6g}` | PnL `{pnl:+.2f} USDT`")
-        else:
-            remain.append(p)
-
-    st.session_state.positions = remain
-    if closed:
-        return "🔒 **Position Closed:**\n" + "\n".join(closed)
-    return f"❌ `{target}` naam ka koi position nahi mila."
+        closed_msgs = []
+        remain = []
+        for p in positions:
+            if target == "ALL" or p["name"].upper() == target or p["sym"].upper() == target:
+                exit_side = "sell" if p["side"] == "LONG" else "buy"
+                try:
+                    ex.create_order(p["sym"], "market", exit_side, p["qty"], params={"reduceOnly": True})
+                    closed_msgs.append(f"- **{p['name']} ({p['side']})** closed.")
+                except Exception as e:
+                    closed_msgs.append(f"- **{p['name']}** close error: `{e}`")
+                    remain.append(p)
+            else:
+                remain.append(p)
+        st.session_state.positions = remain
+        return "🔒 **Binance Demo Close:**\n" + "\n".join(closed_msgs)
+    except Exception as e:
+        return f"❌ Close error: `{e}`"
 
 
 def process_command(query, min_vol=3):
     q = query.strip()
     qu = q.upper()
 
-    # HELP
     if qu in ["HELP", "COMMANDS", "MADAD", "?"]:
         return (
-            "🤖 **Commands jo main samajhta hoon:**\n"
-            "- `BTC`, `SOL`, `ETH` → Coin ka live analysis\n"
-            "- `signal` / `scan` → Poora market scan\n"
+            "🤖 **Commands:**\n"
+            "- `BTC`, `SOL`, `ETH` → live analysis\n"
+            "- `signal` / `scan` → market scan\n"
             "- `top gainers` / `top losers`\n"
-            "- `buy BTC 50` → Paper LONG open (50 USDT)\n"
-            "- `short SOL 50` → Paper SHORT open\n"
+            "- `buy BTC 20` → Binance Demo LONG (20 USDT)\n"
+            "- `short SOL 20` → Binance Demo SHORT\n"
             "- `close BTC` / `close all`\n"
-            "- `balance` / `positions`\n"
-            "- `alert BTC 60000`"
+            "- `positions`"
         )
 
-    # SIGNAL / SCAN
     if any(k in qu for k in ["SIGNAL", "SCAN", "MARKET", "TRADE"]):
         res = scan_batch(min_vol=min_vol, limit=30)
         longs = [r for r in res if r["sig"] == "LONG"][:5]
@@ -313,10 +305,9 @@ def process_command(query, min_vol=3):
             out.append("\n🔴 **Top SHORT:**")
             out.extend(format_signal_msg(r) for r in shorts)
         if not longs and not shorts:
-            out.append("Abhi strong signal nahi hai—WAIT karo.")
+            out.append("Abhi strong signal nahi hai.")
         return "\n".join(out)
 
-    # TOP GAINERS / LOSERS
     if "GAINER" in qu or "TOP" in qu:
         items = get_scan_list(min_vol_m=min_vol, limit=60)
         gainers = sorted(items, key=lambda x: x["chg"], reverse=True)[:6]
@@ -331,86 +322,63 @@ def process_command(query, min_vol=3):
             f"- **{g['sym'].split('/')[0]}**: `{g['chg']:+.2f}%` (Vol ${g['vol']/1e6:.1f}M)" for g in losers
         )
 
-    # BUY / SHORT
     m_buy = re.match(r"^(?:BUY|LONG)\s+([A-Z0-9]+)(?:\s+([\d\.]+))?$", qu)
     m_short = re.match(r"^(?:SHORT|SELL)\s+([A-Z0-9]+)(?:\s+([\d\.]+))?$", qu)
     if m_buy or m_short:
         m = m_buy or m_short
         side = "LONG" if m_buy else "SHORT"
         coin = m.group(1)
-        amt = float(m.group(2)) if m.group(2) else 50.0
-        sym = find_symbol(coin)
-        return paper_open(sym, side, amt)
+        amt = float(m.group(2)) if m.group(2) else 20.0
+        return place_binance_order(coin, side, amt)
 
-    # CLOSE
     if qu.startswith("CLOSE"):
         parts = qu.split()
         target = parts[1] if len(parts) > 1 else "ALL"
-        return paper_close(target)
+        return close_binance_positions(target)
 
-    # BALANCE / POSITIONS
     if qu in ["BALANCE", "PNL", "ACCOUNT", "POSITIONS"]:
-        bal = st.session_state.balance
         pos = st.session_state.positions
-        txt = f"💰 **Paper Balance:** `${bal:.2f}`\n📌 **Open Positions:** {len(pos)}"
+        txt = f"📌 **Open Positions:** {len(pos)}"
         for p in pos:
-            px = current_price(p["sym"]) or p["entry"]
+            px = current_binance_price(p["sym"]) or p["entry"]
             pnl = (px - p["entry"]) * p["qty"] if p["side"] == "LONG" else (p["entry"] - px) * p["qty"]
             txt += f"\n- **{p['name']} ({p['side']})** Entry `{p['entry']:.6g}` | Now `{px:.6g}` | PnL `{pnl:+.2f}`"
         return txt
 
-    # ALERT
-    m_alert = re.match(r"^ALERT\s+([A-Z0-9]+)\s+([\d\.]+)$", qu)
-    if m_alert:
-        coin, px = m_alert.group(1), float(m_alert.group(2))
-        st.session_state.alerts.append((coin, px, datetime.now().strftime("%H:%M:%S")))
-        return f"🔔 Alert set: **{coin}** @ `{px}`"
-
-    # Specific Coin Analysis
-    coin_match = re.match(r"^([A-Z0-9]{2,10})$", qu)
-    if coin_match:
-        sym = find_symbol(qu)
+    if re.match(r"^[A-Z0-9]{2,10}$", qu):
+        sym = f"{qu}/USDT:USDT"
         r = analyze_symbol(sym)
         if r:
             return "📊 **Coin Analysis:**\n" + format_signal_msg(r)
         return f"❌ `{qu}` ka data nahi mila."
 
-    return "🤖 Samajh nahi aaya. `help` likho ya coin name jaise `BTC`, `SOL` ya `signal` likho."
+    return "🤖 Samajh nahi aaya. `help` likho ya `BTC`, `signal` likho."
 
 
 # ---------------- STATE ----------------
 if "messages" not in st.session_state:
     st.session_state.messages = [
-        {"role": "assistant", "content": "Namaste! Main **GROK AI Command Agent** hoon. Jo bolo—coin analysis, signal, paper buy/short—sab karunga. `help` likho commands dekhne ke liye."}
+        {"role": "assistant", "content": "Namaste! Main **GROK AI Trader** hoon. Binance Demo connected hai. `buy BTC 20`, `short SOL 20`, `signal` ya `help` likho."}
     ]
-if "balance" not in st.session_state:
-    st.session_state.balance = 1000.0
 if "positions" not in st.session_state:
     st.session_state.positions = []
-if "closed_trades" not in st.session_state:
-    st.session_state.closed_trades = []
-if "alerts" not in st.session_state:
-    st.session_state.alerts = []
 if "last_alerted" not in st.session_state:
     st.session_state.last_alerted = {}
 if "last_signals" not in st.session_state:
     st.session_state.last_signals = []
 
-# ---------------- SIDEBAR ----------------
 st.sidebar.markdown("### ⚙️ AI Controls")
 auto_scan = st.sidebar.toggle("Auto-Scan Live Signals", value=True)
 interval = st.sidebar.selectbox("Scan Interval (sec)", [30, 60, 120, 300], index=1)
 min_vol = st.sidebar.slider("Min 24h Volume ($M)", 1, 50, 3)
 limit_coins = st.sidebar.slider("Coins per Scan", 15, 60, 30)
-
 st.sidebar.markdown("---")
-st.sidebar.markdown(f"💰 **Paper Balance:** `${st.session_state.balance:.2f}`")
 st.sidebar.markdown(f"📌 **Open Trades:** `{len(st.session_state.positions)}`")
 
 st.markdown("""
 <div class="top-bar">
-    <div class="brand">🤖 GROK <span>AI</span> | Command Trader</div>
-    <div><span class="badge-live">● MEXC Futures Live</span></div>
+    <div class="brand">🤖 GROK <span>AI</span> | Binance Demo Trader</div>
+    <div><span class="badge-live">● MEXC Scan + Binance Demo Orders</span></div>
 </div>
 """, unsafe_allow_html=True)
 
@@ -460,7 +428,7 @@ def live_panel():
                 </div>
                 """, unsafe_allow_html=True)
 
-    st.markdown("### 💬 AI Command Chat")
+    st.markdown("### 💬 AI Command Chat (Binance Demo)")
     for m in st.session_state.messages[-25:]:
         with st.chat_message(m["role"], avatar="🤖" if m["role"] == "assistant" else "👤"):
             st.markdown(m["content"])
@@ -468,7 +436,7 @@ def live_panel():
 
 live_panel()
 
-user_q = st.chat_input("Bolo/kholo: BTC, signal, buy SOL 50, close all, help...")
+user_q = st.chat_input("Likho: BTC, signal, buy BTC 20, short SOL 20, close all, help...")
 if user_q:
     st.session_state.messages.append({"role": "user", "content": user_q})
     reply = process_command(user_q, min_vol=min_vol)

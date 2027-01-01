@@ -1,3 +1,4 @@
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -5,7 +6,7 @@ import ccxt
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="GROK AI | Live Signal Agent", layout="wide")
+st.set_page_config(page_title="GROK AI | Command Trader", layout="wide")
 
 st.markdown("""
 <style>
@@ -21,6 +22,22 @@ st.markdown("""
     .green { color: #22c55e; font-weight: 700; }
     .red { color: #ef4444; font-weight: 700; }
     .gray { color: #9ca3af; font-weight: 700; }
+    div[data-testid="stMetric"] {
+        background: #111827;
+        border: 1px solid #1f2937;
+        border-radius: 10px;
+        padding: 12px 16px;
+    }
+    div[data-testid="stMetricValue"] > div {
+        color: #ffffff !important;
+        font-size: 24px !important;
+        font-weight: 800 !important;
+    }
+    div[data-testid="stMetricLabel"] > div {
+        color: #9ca3af !important;
+        font-size: 12px !important;
+        text-transform: uppercase;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -169,12 +186,7 @@ def scan_batch(min_vol=3, limit=30):
 
 
 def format_signal_msg(r):
-    if r["sig"] == "LONG":
-        icon = "🟢"
-    elif r["sig"] == "SHORT":
-        icon = "🔴"
-    else:
-        icon = "⚪"
+    icon = "🟢" if r["sig"] == "LONG" else ("🔴" if r["sig"] == "SHORT" else "⚪")
     return (
         f"{icon} **{r['sig']} {r['sym']}** @ `{r['price']:.6g}`\n"
         f"- RSI: `{r['rsi']:.1f}` | 24h: `{r['chg']:+.2f}%` | Score: `{r['score']}`\n"
@@ -183,69 +195,221 @@ def format_signal_msg(r):
     )
 
 
-def answer_user(query, min_vol=3):
-    q = query.upper().strip()
-    if any(k in q for k in ["SIGNAL", "SCAN", "MARKET", "TRADE"]):
-        res = scan_batch(min_vol=min_vol, limit=30)
-        longs = [r for r in res if r["sig"] == "LONG"][:5]
-        shorts = [r for r in res if r["sig"] == "SHORT"][:5]
-        lines = [f"🤖 **Scan Done** ({len(res)} coins):"]
-        if longs:
-            lines.append("\n🟢 **Top LONG Signals:**")
-            for r in longs:
-                lines.append(format_signal_msg(r))
-        if shorts:
-            lines.append("\n🔴 **Top SHORT Signals:**")
-            for r in shorts:
-                lines.append(format_signal_msg(r))
-        if not longs and not shorts:
-            lines.append("\nAbhi strong score wale signals nahi mile. Thoda wait karo.")
-        return "\n\n".join(lines)
-
-    if "TOP" in q or "GAINER" in q:
-        items = get_scan_list(min_vol_m=min_vol, limit=50)
-        gainers = sorted(items, key=lambda x: x["chg"], reverse=True)[:5]
-        return "🔥 **Top Gainers (24h):**\n" + "\n".join(
-            f"- **{g['sym'].split('/')[0]}**: `{g['chg']:+.2f}%` (Vol ${g['vol']/1e6:.1f}M)" for g in gainers
-        )
-
+def find_symbol(query):
+    q = query.upper().replace("USDT", "").replace("/", "").strip()
     ex = get_ex()
     try:
         markets = ex.load_markets()
-        matched = None
-        for sym in markets:
-            base = sym.split("/")[0].upper()
-            if q == base or q in base:
-                matched = sym
-                break
-        if matched:
-            r = analyze_symbol(matched)
-            if r:
-                return "📊 **Coin Analysis:**\n" + format_signal_msg(r)
+        for s in markets:
+            base = s.split("/")[0].upper()
+            if base == q or (len(q) >= 3 and base.startswith(q)):
+                if markets[s].get("swap"):
+                    return s
+        for s in markets:
+            base = s.split("/")[0].upper()
+            if q in base and markets[s].get("swap"):
+                return s
     except Exception:
         pass
+    return f"{q}/USDT:USDT"
 
-    return "Coin nahi mila ya network busy hai. Example: `BTC`, `ETH`, `SOL`, `signal`, `top gainers` likho."
+
+def current_price(sym):
+    try:
+        t = get_ex().fetch_ticker(sym)
+        return float(t.get("last") or 0)
+    except Exception:
+        return 0.0
 
 
+def paper_open(sym, side, usdt_amt):
+    r = analyze_symbol(sym)
+    price = r["price"] if r else current_price(sym)
+    if not price or price <= 0:
+        return "❌ Price nahi mila."
+
+    positions = st.session_state.positions
+    if any(p["sym"] == sym for p in positions):
+        return f"⚠️ **{sym.split('/')[0]}** ka position pehle se open hai."
+
+    if st.session_state.balance < usdt_amt:
+        return f"❌ Balance kam hai. Available: `${st.session_state.balance:.2f}`"
+
+    qty = usdt_amt / price
+    sl = r["sl"] if r else price * (0.97 if side == "LONG" else 1.03)
+    tp = r["tp"] if r else price * (1.04 if side == "LONG" else 0.96)
+
+    pos = {
+        "sym": sym,
+        "name": sym.split("/")[0],
+        "side": side,
+        "entry": price,
+        "qty": qty,
+        "usdt": usdt_amt,
+        "sl": sl,
+        "tp": tp,
+        "time": datetime.now().strftime("%H:%M:%S"),
+    }
+    st.session_state.balance -= usdt_amt
+    positions.append(pos)
+    return (
+        f"✅ **PAPER {side} OPENED: {pos['name']}**\n"
+        f"- Entry: `{price:.6g}` | Qty: `{qty:.6g}` | Margin: `${usdt_amt:.2f}`\n"
+        f"- SL: `{sl:.6g}` | TP: `{tp:.6g}`"
+    )
+
+
+def paper_close(target="ALL"):
+    positions = st.session_state.positions
+    if not positions:
+        return "ℹ️ Koi open paper position nahi hai."
+
+    closed = []
+    remain = []
+    for p in positions:
+        if target == "ALL" or p["name"] == target or p["sym"] == target:
+            px = current_price(p["sym"]) or p["entry"]
+            pnl = (px - p["entry"]) * p["qty"] if p["side"] == "LONG" else (p["entry"] - px) * p["qty"]
+            st.session_state.balance += p["usdt"] + pnl
+            st.session_state.closed_trades.append({**p, "exit": px, "pnl": pnl})
+            closed.append(f"- **{p['name']} ({p['side']})**: Exit `{px:.6g}` | PnL `{pnl:+.2f} USDT`")
+        else:
+            remain.append(p)
+
+    st.session_state.positions = remain
+    if closed:
+        return "🔒 **Position Closed:**\n" + "\n".join(closed)
+    return f"❌ `{target}` naam ka koi position nahi mila."
+
+
+def process_command(query, min_vol=3):
+    q = query.strip()
+    qu = q.upper()
+
+    # HELP
+    if qu in ["HELP", "COMMANDS", "MADAD", "?"]:
+        return (
+            "🤖 **Commands jo main samajhta hoon:**\n"
+            "- `BTC`, `SOL`, `ETH` → Coin ka live analysis\n"
+            "- `signal` / `scan` → Poora market scan\n"
+            "- `top gainers` / `top losers`\n"
+            "- `buy BTC 50` → Paper LONG open (50 USDT)\n"
+            "- `short SOL 50` → Paper SHORT open\n"
+            "- `close BTC` / `close all`\n"
+            "- `balance` / `positions`\n"
+            "- `alert BTC 60000`"
+        )
+
+    # SIGNAL / SCAN
+    if any(k in qu for k in ["SIGNAL", "SCAN", "MARKET", "TRADE"]):
+        res = scan_batch(min_vol=min_vol, limit=30)
+        longs = [r for r in res if r["sig"] == "LONG"][:5]
+        shorts = [r for r in res if r["sig"] == "SHORT"][:5]
+        out = [f"🤖 **Scan Done ({len(res)} coins):**"]
+        if longs:
+            out.append("\n🟢 **Top LONG:**")
+            out.extend(format_signal_msg(r) for r in longs)
+        if shorts:
+            out.append("\n🔴 **Top SHORT:**")
+            out.extend(format_signal_msg(r) for r in shorts)
+        if not longs and not shorts:
+            out.append("Abhi strong signal nahi hai—WAIT karo.")
+        return "\n".join(out)
+
+    # TOP GAINERS / LOSERS
+    if "GAINER" in qu or "TOP" in qu:
+        items = get_scan_list(min_vol_m=min_vol, limit=60)
+        gainers = sorted(items, key=lambda x: x["chg"], reverse=True)[:6]
+        return "🔥 **Top Gainers:**\n" + "\n".join(
+            f"- **{g['sym'].split('/')[0]}**: `{g['chg']:+.2f}%` (Vol ${g['vol']/1e6:.1f}M)" for g in gainers
+        )
+
+    if "LOSER" in qu:
+        items = get_scan_list(min_vol_m=min_vol, limit=60)
+        losers = sorted(items, key=lambda x: x["chg"])[:6]
+        return "📉 **Top Losers:**\n" + "\n".join(
+            f"- **{g['sym'].split('/')[0]}**: `{g['chg']:+.2f}%` (Vol ${g['vol']/1e6:.1f}M)" for g in losers
+        )
+
+    # BUY / SHORT
+    m_buy = re.match(r"^(?:BUY|LONG)\s+([A-Z0-9]+)(?:\s+([\d\.]+))?$", qu)
+    m_short = re.match(r"^(?:SHORT|SELL)\s+([A-Z0-9]+)(?:\s+([\d\.]+))?$", qu)
+    if m_buy or m_short:
+        m = m_buy or m_short
+        side = "LONG" if m_buy else "SHORT"
+        coin = m.group(1)
+        amt = float(m.group(2)) if m.group(2) else 50.0
+        sym = find_symbol(coin)
+        return paper_open(sym, side, amt)
+
+    # CLOSE
+    if qu.startswith("CLOSE"):
+        parts = qu.split()
+        target = parts[1] if len(parts) > 1 else "ALL"
+        return paper_close(target)
+
+    # BALANCE / POSITIONS
+    if qu in ["BALANCE", "PNL", "ACCOUNT", "POSITIONS"]:
+        bal = st.session_state.balance
+        pos = st.session_state.positions
+        txt = f"💰 **Paper Balance:** `${bal:.2f}`\n📌 **Open Positions:** {len(pos)}"
+        for p in pos:
+            px = current_price(p["sym"]) or p["entry"]
+            pnl = (px - p["entry"]) * p["qty"] if p["side"] == "LONG" else (p["entry"] - px) * p["qty"]
+            txt += f"\n- **{p['name']} ({p['side']})** Entry `{p['entry']:.6g}` | Now `{px:.6g}` | PnL `{pnl:+.2f}`"
+        return txt
+
+    # ALERT
+    m_alert = re.match(r"^ALERT\s+([A-Z0-9]+)\s+([\d\.]+)$", qu)
+    if m_alert:
+        coin, px = m_alert.group(1), float(m_alert.group(2))
+        st.session_state.alerts.append((coin, px, datetime.now().strftime("%H:%M:%S")))
+        return f"🔔 Alert set: **{coin}** @ `{px}`"
+
+    # Specific Coin Analysis
+    coin_match = re.match(r"^([A-Z0-9]{2,10})$", qu)
+    if coin_match:
+        sym = find_symbol(qu)
+        r = analyze_symbol(sym)
+        if r:
+            return "📊 **Coin Analysis:**\n" + format_signal_msg(r)
+        return f"❌ `{qu}` ka data nahi mila."
+
+    return "🤖 Samajh nahi aaya. `help` likho ya coin name jaise `BTC`, `SOL` ya `signal` likho."
+
+
+# ---------------- STATE ----------------
 if "messages" not in st.session_state:
     st.session_state.messages = [
-        {"role": "assistant", "content": "Namaste! Main **GROK AI Trader** hoon. Neeche `signal` likho ya auto-scan on rakho—main live signals dunga."}
+        {"role": "assistant", "content": "Namaste! Main **GROK AI Command Agent** hoon. Jo bolo—coin analysis, signal, paper buy/short—sab karunga. `help` likho commands dekhne ke liye."}
     ]
+if "balance" not in st.session_state:
+    st.session_state.balance = 1000.0
+if "positions" not in st.session_state:
+    st.session_state.positions = []
+if "closed_trades" not in st.session_state:
+    st.session_state.closed_trades = []
+if "alerts" not in st.session_state:
+    st.session_state.alerts = []
 if "last_alerted" not in st.session_state:
     st.session_state.last_alerted = {}
 if "last_signals" not in st.session_state:
     st.session_state.last_signals = []
 
+# ---------------- SIDEBAR ----------------
 st.sidebar.markdown("### ⚙️ AI Controls")
 auto_scan = st.sidebar.toggle("Auto-Scan Live Signals", value=True)
 interval = st.sidebar.selectbox("Scan Interval (sec)", [30, 60, 120, 300], index=1)
 min_vol = st.sidebar.slider("Min 24h Volume ($M)", 1, 50, 3)
 limit_coins = st.sidebar.slider("Coins per Scan", 15, 60, 30)
 
+st.sidebar.markdown("---")
+st.sidebar.markdown(f"💰 **Paper Balance:** `${st.session_state.balance:.2f}`")
+st.sidebar.markdown(f"📌 **Open Trades:** `{len(st.session_state.positions)}`")
+
 st.markdown("""
 <div class="top-bar">
-    <div class="brand">🤖 GROK <span>AI</span> | Live Signal Agent</div>
+    <div class="brand">🤖 GROK <span>AI</span> | Command Trader</div>
     <div><span class="badge-live">● MEXC Futures Live</span></div>
 </div>
 """, unsafe_allow_html=True)
@@ -296,16 +460,17 @@ def live_panel():
                 </div>
                 """, unsafe_allow_html=True)
 
-    st.markdown("### 💬 AI Chat & Alerts")
-    for m in st.session_state.messages[-20:]:
+    st.markdown("### 💬 AI Command Chat")
+    for m in st.session_state.messages[-25:]:
         with st.chat_message(m["role"], avatar="🤖" if m["role"] == "assistant" else "👤"):
             st.markdown(m["content"])
 
 
 live_panel()
 
-user_q = st.chat_input("Pucho: BTC, ETH, signal, top gainers...")
+user_q = st.chat_input("Bolo/kholo: BTC, signal, buy SOL 50, close all, help...")
 if user_q:
     st.session_state.messages.append({"role": "user", "content": user_q})
-    st.session_state.messages.append({"role": "assistant", "content": answer_user(user_q, min_vol=min_vol)})
+    reply = process_command(user_q, min_vol=min_vol)
+    st.session_state.messages.append({"role": "assistant", "content": reply})
     st.rerun()

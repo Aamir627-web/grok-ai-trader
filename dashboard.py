@@ -7,8 +7,7 @@ import streamlit as st
 
 st.set_page_config(page_title="GROK AI | Live Signal Agent", layout="wide")
 
-st.markdown(
-    """
+st.markdown("""
 <style>
     .stApp { background-color: #0b0f17; color: #e5e7eb; }
     .top-bar { display: flex; justify-content: space-between; align-items: center; background: #111827; padding: 12px 20px; border: 1px solid #1f2937; border-radius: 10px; margin-bottom: 12px; }
@@ -23,21 +22,17 @@ st.markdown(
     .red { color: #ef4444; font-weight: 700; }
     .gray { color: #9ca3af; font-weight: 700; }
 </style>
-""",
-    unsafe_allow_html=True,
-)
+""", unsafe_allow_html=True)
 
 
 @st.cache_resource
 def get_ex():
-    return ccxt.binance(
-        {
-            "enableRateLimit": True,
-            "rateLimit": 150,
-            "retries": 3,
-            "options": {"defaultType": "future", "fetchMarkets": ["linear"]},
-        }
-    )
+    return ccxt.mexc({
+        "enableRateLimit": True,
+        "rateLimit": 150,
+        "retries": 3,
+        "options": {"defaultType": "swap"},
+    })
 
 
 def rsi(series, period=6):
@@ -52,14 +47,13 @@ def rsi(series, period=6):
 @st.cache_data(ttl=45)
 def get_scan_list(min_vol_m=3, limit=30):
     ex = get_ex()
-    markets = ex.load_markets()
-    perps = [
-        s
-        for s, m in markets.items()
-        if m.get("swap") and m.get("quote") == "USDT" and m.get("active")
-    ]
     try:
-        tickers = ex.fetch_tickers(perps)
+        markets = ex.load_markets()
+        perps = [
+            s for s, m in markets.items()
+            if m.get("swap") and m.get("quote") == "USDT" and m.get("active")
+        ]
+        tickers = ex.fetch_tickers()
     except Exception:
         return []
 
@@ -71,10 +65,9 @@ def get_scan_list(min_vol_m=3, limit=30):
         if vol >= min_vol_m * 1_000_000:
             rows.append({"sym": s, "vol": vol, "chg": chg})
 
-    # Top volume + Top gainers + Top losers mix
-    by_vol = sorted(rows, key=lambda x: x["vol"], reverse=True)[: limit // 2]
-    by_gain = sorted(rows, key=lambda x: x["chg"], reverse=True)[: limit // 4]
-    by_loss = sorted(rows, key=lambda x: x["chg"])[: limit // 4]
+    by_vol = sorted(rows, key=lambda x: x["vol"], reverse=True)[:max(limit // 2, 5)]
+    by_gain = sorted(rows, key=lambda x: x["chg"], reverse=True)[:max(limit // 4, 3)]
+    by_loss = sorted(rows, key=lambda x: x["chg"])[:max(limit // 4, 3)]
 
     seen = set()
     final = []
@@ -94,54 +87,46 @@ def analyze_symbol(sym, chg=0.0):
         df = pd.DataFrame(ohlcv, columns=["ts", "open", "high", "low", "close", "vol"])
 
         price = float(df["close"].iloc[-1])
-        vwap = float(
-            (df["close"] * df["vol"]).cumsum().iloc[-1]
-            / (df["vol"].cumsum().iloc[-1] + 1e-9)
-        )
+        vwap = float((df["close"] * df["vol"]).cumsum().iloc[-1] / (df["vol"].cumsum().iloc[-1] + 1e-9))
         ema9 = float(df["close"].ewm(span=9, adjust=False).mean().iloc[-1])
         ema21 = float(df["close"].ewm(span=21, adjust=False).mean().iloc[-1])
         r_val = float(rsi(df["close"], 6).iloc[-1])
         r_prev = float(rsi(df["close"], 6).iloc[-2])
 
-        # Wick & body
         last = df.iloc[-1]
         rng = last["high"] - last["low"]
         upper_wick = (last["high"] - max(last["open"], last["close"])) / (rng + 1e-9)
         lower_wick = (min(last["open"], last["close"]) - last["low"]) / (rng + 1e-9)
 
-        # Score-based voting (-3 se +3)
         score = 0
         reasons = []
 
-        # 1. Trend (VWAP + EMA)
         if price > vwap and ema9 > ema21:
             score += 1
-            reasons.append("Bullish Trend (VWAP+EMA)")
+            reasons.append("Bullish VWAP+EMA")
         elif price < vwap and ema9 < ema21:
             score -= 1
-            reasons.append("Bearish Trend (VWAP+EMA)")
+            reasons.append("Bearish VWAP+EMA")
 
-        # 2. RSI Momentum / Reversal
         if r_val <= 32 and r_val > r_prev:
             score += 1
-            reasons.append(f"RSI Oversold Bounce ({r_val:.1f})")
+            reasons.append(f"Oversold Bounce ({r_val:.1f})")
         elif r_val >= 72 and r_val < r_prev:
             score -= 1
-            reasons.append(f"RSI Overbought Rejection ({r_val:.1f})")
+            reasons.append(f"Overbought Reject ({r_val:.1f})")
         elif 45 <= r_val <= 65 and price > vwap:
             score += 1
-            reasons.append(f"RSI Healthy Bullish ({r_val:.1f})")
+            reasons.append(f"RSI Bullish ({r_val:.1f})")
         elif 35 <= r_val <= 55 and price < vwap:
             score -= 1
-            reasons.append(f"RSI Weak Bearish ({r_val:.1f})")
+            reasons.append(f"RSI Weak ({r_val:.1f})")
 
-        # 3. Wick / Rejection / 24h Pump-Dump Fade
         if lower_wick > 0.45 and price > vwap:
             score += 1
-            reasons.append("Strong Lower Wick Support")
+            reasons.append("Lower Wick Support")
         elif upper_wick > 0.45:
             score -= 1
-            reasons.append("Strong Upper Wick Rejection")
+            reasons.append("Upper Wick Reject")
 
         if chg > 18 and r_val > 68:
             score -= 1
@@ -150,13 +135,7 @@ def analyze_symbol(sym, chg=0.0):
             score += 1
             reasons.append(f"Dump Oversold ({chg:.1f}%)")
 
-        if score >= 2:
-            sig = "LONG"
-        elif score <= -2:
-            sig = "SHORT"
-        else:
-            sig = "WAIT"
-
+        sig = "LONG" if score >= 2 else ("SHORT" if score <= -2 else "WAIT")
         sl = price * (0.97 if sig == "LONG" else 1.03)
         tp = price * (1.04 if sig == "LONG" else 0.96)
 
@@ -227,87 +206,74 @@ def answer_user(query, min_vol=3):
         items = get_scan_list(min_vol_m=min_vol, limit=50)
         gainers = sorted(items, key=lambda x: x["chg"], reverse=True)[:5]
         return "🔥 **Top Gainers (24h):**\n" + "\n".join(
-            f"- **{g['sym'].split('/')[0]}**: `{g['chg']:+.2f}%` (Vol ${g['vol']/1e6:.1f}M)"
-            for g in gainers
+            f"- **{g['sym'].split('/')[0]}**: `{g['chg']:+.2f}%` (Vol ${g['vol']/1e6:.1f}M)" for g in gainers
         )
 
     ex = get_ex()
-    markets = ex.load_markets()
-    matched = None
-    for sym in markets:
-        base = sym.split("/")[0].upper()
-        if q == base or q in base:
-            matched = sym
-            break
-    if matched:
-        r = analyze_symbol(matched)
-        if r:
-            return "📊 **Coin Analysis:**\n" + format_signal_msg(r)
-    return (
-        "Coin nahi mila. Example: `BTC`, `KGEN`, `RED`, `signal`, `top gainers` likho."
-    )
+    try:
+        markets = ex.load_markets()
+        matched = None
+        for sym in markets:
+            base = sym.split("/")[0].upper()
+            if q == base or q in base:
+                matched = sym
+                break
+        if matched:
+            r = analyze_symbol(matched)
+            if r:
+                return "📊 **Coin Analysis:**\n" + format_signal_msg(r)
+    except Exception:
+        pass
+
+    return "Coin nahi mila ya network busy hai. Example: `BTC`, `ETH`, `SOL`, `signal`, `top gainers` likho."
 
 
-# ---------------- SESSION STATE ----------------
 if "messages" not in st.session_state:
     st.session_state.messages = [
-        {
-            "role": "assistant",
-            "content": "Namaste! Main **GROK AI Trader** hoon. Neeche `signal` likho ya auto-scan on rakho—main live Binance signals dunga.",
-        }
+        {"role": "assistant", "content": "Namaste! Main **GROK AI Trader** hoon. Neeche `signal` likho ya auto-scan on rakho—main live signals dunga."}
     ]
 if "last_alerted" not in st.session_state:
     st.session_state.last_alerted = {}
 if "last_signals" not in st.session_state:
     st.session_state.last_signals = []
 
-# ---------------- SIDEBAR ----------------
 st.sidebar.markdown("### ⚙️ AI Controls")
 auto_scan = st.sidebar.toggle("Auto-Scan Live Signals", value=True)
 interval = st.sidebar.selectbox("Scan Interval (sec)", [30, 60, 120, 300], index=1)
 min_vol = st.sidebar.slider("Min 24h Volume ($M)", 1, 50, 3)
 limit_coins = st.sidebar.slider("Coins per Scan", 15, 60, 30)
 
-st.markdown(
-    """
+st.markdown("""
 <div class="top-bar">
     <div class="brand">🤖 GROK <span>AI</span> | Live Signal Agent</div>
-    <div><span class="badge-live">● Binance Futures Live</span></div>
+    <div><span class="badge-live">● MEXC Futures Live</span></div>
 </div>
-""",
-    unsafe_allow_html=True,
-)
+""", unsafe_allow_html=True)
 
 
-# ---------------- LIVE SIGNALS + CHAT ----------------
 @st.fragment(run_every=interval if auto_scan else None)
 def live_panel():
     res = scan_batch(min_vol=min_vol, limit=limit_coins)
     longs = [r for r in res if r["sig"] == "LONG"]
     shorts = [r for r in res if r["sig"] == "SHORT"]
-    st.session_state.last_signals = longs[:6] + shorts[:6]
+    st.session_state.last_signals = (longs[:6] + shorts[:6])
 
-    # New signals chat me add karo
     now = time.time()
     for r in longs + shorts:
         key = f"{r['sym']}_{r['sig']}"
         if now - st.session_state.last_alerted.get(key, 0) > 600:
             st.session_state.last_alerted[key] = now
-            st.session_state.messages.append(
-                {
-                    "role": "assistant",
-                    "content": f"🚨 **LIVE SIGNAL**\n" + format_signal_msg(r),
-                }
-            )
+            st.session_state.messages.append({
+                "role": "assistant",
+                "content": f"🚨 **LIVE SIGNAL**\n" + format_signal_msg(r)
+            })
 
-    # Top Stats
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Scanned Coins", len(res))
     c2.metric("LONG Signals", len(longs))
     c3.metric("SHORT Signals", len(shorts))
     c4.metric("Last Scan", datetime.now().strftime("%H:%M:%S"))
 
-    # Signal Cards
     st.markdown("### 🎯 Active Signals")
     if not st.session_state.last_signals:
         st.info("Abhi koi strong signal nahi. Auto-scan chal raha hai...")
@@ -315,18 +281,9 @@ def live_panel():
         cols = st.columns(3)
         for i, r in enumerate(st.session_state.last_signals[:6]):
             with cols[i % 3]:
-                cls = (
-                    "sig-long"
-                    if r["sig"] == "LONG"
-                    else ("sig-short" if r["sig"] == "SHORT" else "sig-wait")
-                )
-                color = (
-                    "green"
-                    if r["sig"] == "LONG"
-                    else ("red" if r["sig"] == "SHORT" else "gray")
-                )
-                st.markdown(
-                    f"""
+                cls = "sig-long" if r["sig"] == "LONG" else ("sig-short" if r["sig"] == "SHORT" else "sig-wait")
+                color = "green" if r["sig"] == "LONG" else ("red" if r["sig"] == "SHORT" else "gray")
+                st.markdown(f"""
                 <div class="sig-card {cls}">
                     <div style="display:flex;justify-content:space-between;">
                         <b>{r['sym']}</b>
@@ -337,25 +294,18 @@ def live_panel():
                     <div style="font-size:11px;color:#9ca3af;margin-top:4px;">{r['reasons']}</div>
                     <div style="font-size:11px;color:#e5e7eb;margin-top:4px;">SL: {r['sl']:.6g} | TP: {r['tp']:.6g}</div>
                 </div>
-                """,
-                    unsafe_allow_html=True,
-                )
+                """, unsafe_allow_html=True)
 
-    # Chat history
     st.markdown("### 💬 AI Chat & Alerts")
     for m in st.session_state.messages[-20:]:
-        with st.chat_message(
-            m["role"], avatar="🤖" if m["role"] == "assistant" else "👤"
-        ):
+        with st.chat_message(m["role"], avatar="🤖" if m["role"] == "assistant" else "👤"):
             st.markdown(m["content"])
 
 
 live_panel()
 
-user_q = st.chat_input("Pucho: BTC, KGEN, RED, signal, top gainers...")
+user_q = st.chat_input("Pucho: BTC, ETH, signal, top gainers...")
 if user_q:
     st.session_state.messages.append({"role": "user", "content": user_q})
-    st.session_state.messages.append(
-        {"role": "assistant", "content": answer_user(user_q, min_vol=min_vol)}
-    )
+    st.session_state.messages.append({"role": "assistant", "content": answer_user(user_q, min_vol=min_vol)})
     st.rerun()
